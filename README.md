@@ -10,6 +10,7 @@ Salesforce Services の日本インスタンス（`countryCode: JP`）のステ�
 GitHub Actions (Cron: */15 * * * *)
   └─ check_status.py
        ├─ Salesforce Status API から JP インスタンスを取得
+       ├─ リリースノート変更ログ（英語版ヘルプページ）を Playwright で取得
        ├─ state.json（Actions Cache）と差分比較
        └─ 変化あり → Slack ワークフロー Webhook URL に POST → チャンネルへ投稿
 ```
@@ -65,6 +66,28 @@ GitHub Actions (Cron: */15 * * * *)
 
 ---
 
+## リリースノート変更ログの監視
+
+リリースノートの変更ログ（`(Added the week of …)` / `(Updated the week of …)` が追記されるページ）を巡回し、**前回に無かった項目**を Slack に通知します。
+
+- 対象は**英語版**ページ（`language=en_US`）。日本語版は反映が遅れるため使いません
+- ページは JavaScript で描画されるため、`release_notes.py` が Playwright（Chromium）で本文を取得します
+- 初回実行は**ベースライン保存のみ**で通知しません（既存の約 900 件を一括通知しないため）
+- 取得失敗・件数異常（100 件未満、または前回の 80% 未満）のときは前回状態を維持し、通知しません。障害監視は継続します
+- 通知は「🆕 追記」「🔄 更新」の別、追記週、件名（更新は更新内容の 1 行）、ページ URL です
+
+### メジャーバージョンアップ時の URL 変更（年 3 回: Spring / Summer / Winter）
+
+ページ URL の `release=` の値がリリースごとに変わります。Spring '27（2027 年 2 月頃）などへ切り替えるときは、次の手順で更新してください。
+
+1. 新しい変更ログページを英語版で開き、URL をコピーする（末尾に `&language=en_US` を付ける）
+2. リポジトリ → Settings → Secrets and variables → Actions → **Variables** → `RELEASE_NOTES_URL` を新規作成（または更新）
+保存済みの URL と現在の URL が異なる場合は、その回を**ベースライン保存のみ**（通知なし）として扱うため、新しいページの項目が一括通知されることはありません。Cache の削除も不要です。
+
+URL を設定しない場合は `release_notes.py` の既定値（`release=264`）を使います。
+
+---
+
 ## ファイル構成
 
 ```
@@ -73,7 +96,8 @@ SlackBot/
 │   └── workflows/
 │       └── salesforce-status.yml   # Cron 定義（15分ごと）
 ├── check_status.py                  # メインスクリプト
-├── requirements.txt                 # 依存ライブラリ（requests のみ）
+├── release_notes.py                 # リリースノート変更ログの取得・差分・整形
+├── requirements.txt                 # 依存ライブラリ（requests / playwright）
 └── README.md
 ```
 
@@ -83,6 +107,7 @@ SlackBot/
 
 ```bash
 pip install -r requirements.txt
+playwright install chromium
 export SLACK_WEBHOOK_URL="https://hooks.slack.com/triggers/..."
 python check_status.py
 ```
