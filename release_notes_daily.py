@@ -26,22 +26,31 @@ STATE_FILE = Path(os.environ.get("RELEASE_NOTES_STATE_FILE", "release_notes_stat
 PREFERRED_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
 
 MAX_ITEMS_FOR_AI = 60  # 1 回の要約に渡す最大件数
-BATCH_SIZE = 30  # Gemini に 1 回で渡す件数（出力長の上限対策）
 MAX_MESSAGE_CHARS = 3500
 
-PROMPT = """あなたは Salesforce の管理者向けに、リリースノートの変更ログを日本語で要約する担当者です。
-以下は、前回の確認以降に追加（Added）または更新（Updated）された項目です。
-「機能: 件名」の形式で、機能分野が先頭に付いています。
+PROMPT = """あなたは Salesforce 管理者向けに、リリースノートの変更ログを日本語で要約する担当者です。
+読み手は、これを読んで「自分の組織で何か対応が要るか」を数秒で判断したい管理者です。
 
-【出力ルール】
-- 重要度の高い順に並べる。次に該当するものは「要注意」として先頭に置く:
-  ログイン・認証・MFA・SSO・API 連携・接続アプリ・権限・セキュリティ・Release Update（強制適用）・廃止（retire / deprecate / end of life）
-- 各項目は次の形式で、1 項目あたり 2 行以内にする:
-  ・[要注意] か [通常] 【機能分野】日本語の件名
-    何が変わるか・影響を 1 文で（原文に書かれていないことは推測しない）
-- 更新（Updated）の項目は、更新内容（detail）を踏まえて何が更新されたかを書く
-- 固有名詞（製品名・機能名）は英語のまま残してよい
-- 前置き・結びの文章は書かない
+以下は、前回の確認以降に追加（追加）または更新（更新）された項目です。
+各項目は「機能分野: 件名」の形式で、更新には更新内容が付いています。
+
+【出力形式】（この形式だけを出力する。前置き・結びは書かない）
+■ 要注意（確認・対応が必要になり得るもの）
+・【機能分野】日本語の件名
+　└ 何が変わるか／何に影響するかを 1 文で
+
+■ その他
+・【機能分野】日本語の件名 ― 要点を 1 文で
+
+【ルール】
+- 「要注意」に入れるのは次に該当するものだけ:
+  ログイン・認証・MFA・SSO・API 連携・接続アプリ・権限・セキュリティ・Release Update（強制適用）・廃止（retire / deprecate / end of life）・既存の動作が変わるもの
+- 新機能の追加や、機能の一般提供開始（GA）、対応国・言語の追加は「その他」に入れる
+- 該当がない区分は、見出しごと書かない
+- 同じ機能が複数回出てきたら、1 つにまとめる（追加と更新が両方ある場合は、更新内容を踏まえて 1 項目にする）
+- 件名は日本語に訳す。製品名・機能名（Agentforce、Release Update など）は英語のまま残す
+- 要点は原文に書かれていることだけで書く。書かれていない影響や、対応方法を推測しない
+- 太字記号（アスタリスク）や Markdown は使わない
 
 【項目】
 {items}
@@ -52,9 +61,9 @@ def render_items_for_prompt(items: list[dict]) -> str:
     lines = []
     for it in items:
         kind = "追加" if it["tag"] == "Added" else "更新"
-        line = f"- ({kind}, {it['week']}週) {it['title']}"
+        line = f"- ({kind}, {it['week']} の週) {it['title']}"
         if it["detail"]:
-            line += f"\n  更新内容: {it['detail']}"
+            line += f"\n  更新内容(原文): {it['detail']}"
         lines.append(line)
     return "\n".join(lines)
 
@@ -73,57 +82,58 @@ def candidate_models(client) -> list[str]:
 
 
 def summarize_with_gemini(items: list[dict]) -> str:
-    """Gemini で日本語要約する。失敗したら例外を送出する。"""
+    """Gemini で日本語要約する。失敗したら例外を送出する。
+
+    同じ機能の「追加」と「更新」を 1 項目にまとめ、見出しも 1 組にするため、
+    分割せず 1 回の呼び出しで全件を渡す。
+    """
     from google import genai
 
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY が設定されていません")
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    models = candidate_models(client)
-    parts: list[str] = []
-    for start in range(0, len(items), BATCH_SIZE):
-        prompt = PROMPT.format(items=render_items_for_prompt(items[start:start + BATCH_SIZE]))
-        last_error: Exception | None = None
-        for model in models:
-            try:
-                resp = client.models.generate_content(model=model, contents=prompt)
-                text = (resp.text or "").strip()
-                if text:
-                    parts.append(text)
-                    break
-            except Exception as e:  # noqa: BLE001
-                last_error = e
-                print(f"モデル '{model}' で失敗: {e}", file=sys.stderr)
-        else:
-            raise RuntimeError(f"Gemini での要約に失敗しました: {last_error}")
-    return "\n".join(parts)
+    prompt = PROMPT.format(items=render_items_for_prompt(items))
+    last_error: Exception | None = None
+    for model in candidate_models(client):
+        try:
+            resp = client.models.generate_content(model=model, contents=prompt)
+            text = (resp.text or "").strip()
+            if text:
+                return text
+            last_error = RuntimeError(f"モデル '{model}' の応答が空でした")
+        except Exception as e:  # noqa: BLE001
+            last_error = e
+            print(f"モデル '{model}' で失敗: {e}", file=sys.stderr)
+    raise RuntimeError(f"Gemini での要約に失敗しました: {last_error}")
 
 
 def format_fallback(items: list[dict]) -> str:
-    """AI を使えないときの英語原文表示。"""
-    lines = []
+    """AI を使えないときの原文（英語）表示。同じ件名は 1 つにまとめる。"""
+    grouped: dict[str, list[dict]] = {}
     for it in items:
-        label = "追記" if it["tag"] == "Added" else "更新"
-        entry = f"・[{label}]（{it['week']}週）{it['title']}"
-        if it["detail"]:
-            entry += f"\n    {it['detail']}"
-        lines.append(entry)
+        grouped.setdefault(it["title"], []).append(it)
+    lines = []
+    for title, group in grouped.items():
+        lines.append(f"・{title}")
+        for it in group:
+            label = "追加" if it["tag"] == "Added" else "更新"
+            lines.append(f"　└ {label}（{it['week']} の週）" + (f" {it['detail']}" if it["detail"] else ""))
     return "\n".join(lines)
 
 
 def build_message(items: list[dict], summary_text: str, ai_ok: bool, omitted: int, url: str) -> str:
-    added = sum(1 for i in items if i["tag"] == "Added")
-    updated = len(items) - added
-    head = f"*Salesforce リリースノート変更ログ（{added} 件追加 / {updated} 件更新）*"
+    """Slack ワークフローは太字記法を解釈しないため、記号による装飾は使わない。"""
+    titles = len({i["title"] for i in items})
+    head = f"【Salesforce リリースノート 変更ログ】新しい変更が {titles} 件ありました"
     if not ai_ok:
-        head += "\n※ AI 要約に失敗したため原文（英語）のまま表示します"
+        head += "\n※ AI 要約に失敗したため、原文（英語）のまま表示します"
     body = summary_text
     if omitted > 0:
-        body += f"\n…ほか {omitted} 件は下記ページで確認してください"
-    msg = f"{head}\n\n{body}\n\n詳細: {url}"
+        body += f"\n\n…ほか {omitted} 件は下記ページで確認してください"
+    msg = f"{head}\n\n{body}\n\n▼ 変更ログ（英語版）\n{url}"
     if len(msg) > MAX_MESSAGE_CHARS:
-        msg = msg[: MAX_MESSAGE_CHARS - 40] + f"\n…（省略）\n詳細: {url}"
+        msg = msg[: MAX_MESSAGE_CHARS - 60] + f"\n…（省略）\n\n▼ 変更ログ（英語版）\n{url}"
     return msg
 
 
