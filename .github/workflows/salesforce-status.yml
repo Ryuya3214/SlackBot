@@ -31,13 +31,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # リリースノート変更ログ（JS 描画ページ）の取得に Chromium を使用
-      - name: Install Chromium for Playwright
-        run: playwright install --with-deps chromium
-
       - name: Run status check
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          # メジャーバージョンアップ時はリポジトリ変数 RELEASE_NOTES_URL を更新する
-          RELEASE_NOTES_URL: ${{ vars.RELEASE_NOTES_URL }}
         run: python check_status.py

@@ -81,25 +81,3 @@ def is_plausible(items: dict, prev_items: dict) -> bool:
 def diff_items(prev_items: dict, curr_items: dict) -> list[dict]:
     """前回に無かった項目（新規追記・更新）を返す。"""
     return [v for k, v in curr_items.items() if k not in prev_items]
-
-
-MAX_ITEMS_IN_MESSAGE = 20
-MAX_MESSAGE_CHARS = 3500
-
-
-def format_release_notes_message(new_items: list[dict], url: str = RELEASE_NOTES_URL) -> str:
-    lines = ["*Salesforce リリースノート変更ログ 更新通知*"]
-    for it in new_items[:MAX_ITEMS_IN_MESSAGE]:
-        label = "🆕 追記" if it["tag"] == "Added" else "🔄 更新"
-        entry = f"{label}（{it['week']}週） {it['title']}"
-        if it["detail"]:
-            entry += f"\n  {it['detail']}"
-        lines.append(entry)
-    rest = len(new_items) - MAX_ITEMS_IN_MESSAGE
-    if rest > 0:
-        lines.append(f"…ほか {rest} 件")
-    lines.append(f"詳細: {url}")
-    msg = "\n".join(lines)
-    if len(msg) > MAX_MESSAGE_CHARS:
-        msg = msg[: MAX_MESSAGE_CHARS - 20] + "\n…（省略）\n詳細: " + url
-    return msg

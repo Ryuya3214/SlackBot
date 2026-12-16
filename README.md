@@ -10,9 +10,14 @@ Salesforce Services の日本インスタンス（`countryCode: JP`）のステ�
 GitHub Actions (Cron: */15 * * * *)
   └─ check_status.py
        ├─ Salesforce Status API から JP インスタンスを取得
-       ├─ リリースノート変更ログ（英語版ヘルプページ）を Playwright で取得
        ├─ state.json（Actions Cache）と差分比較
        └─ 変化あり → Slack ワークフロー Webhook URL に POST → チャンネルへ投稿
+
+cron-job.org（平日朝）→ GitHub API workflow_dispatch
+  └─ release_notes_daily.py（リリースノート変更ログの日次サマリ）
+       ├─ 変更ログ（英語版）を Playwright で取得
+       ├─ release_notes_state.json（Actions Cache）と差分比較
+       └─ 差分あり → Gemini で日本語要約 → Slack ワークフロー Webhook に POST
 ```
 
 ---
@@ -40,6 +45,7 @@ GitHub Actions (Cron: */15 * * * *)
 | Secret 名 | 内容 |
 |---|---|
 | `SLACK_WEBHOOK_URL` | 手順 1 でコピーした Webhook URL |
+| `GEMINI_API_KEY` | リリースノートの日本語要約用。[Google AI Studio](https://aistudio.google.com/) で無料発行（日次サマリのみ使用） |
 
 ### 3. GitHub Actions を有効にして動作確認する
 
@@ -66,15 +72,33 @@ GitHub Actions (Cron: */15 * * * *)
 
 ---
 
-## リリースノート変更ログの監視
+## リリースノート変更ログの日次サマリ
 
-リリースノートの変更ログ（`(Added the week of …)` / `(Updated the week of …)` が追記されるページ）を巡回し、**前回に無かった項目**を Slack に通知します。
+リリースノートの変更ログ（`(Added the week of …)` / `(Updated the week of …)` が追記されるページ）を、**平日朝に 1 回**巡回し、前回から増えた項目を **Gemini で日本語に要約**して Slack に投稿します。ワークフローは `release-notes-daily.yml` です。
 
 - 対象は**英語版**ページ（`language=en_US`）。日本語版は反映が遅れるため使いません
 - ページは JavaScript で描画されるため、`release_notes.py` が Playwright（Chromium）で本文を取得します
-- 初回実行は**ベースライン保存のみ**で通知しません（既存の約 900 件を一括通知しないため）
-- 取得失敗・件数異常（100 件未満、または前回の 80% 未満）のときは前回状態を維持し、通知しません。障害監視は継続します
-- 通知は「🆕 追記」「🔄 更新」の別、追記週、件名（更新は更新内容の 1 行）、ページ URL です
+- 差分がない日は**投稿しません**
+- 要約は「[要注意]」を先頭に並べます。ログイン・認証・MFA・SSO・API 連携・権限・セキュリティ・Release Update・廃止に関わる項目が対象です
+- Gemini が使えない場合は、英語の原文のまま投稿します（メッセージ冒頭に注記が付きます）
+- 初回実行は**ベースライン保存のみ**で投稿しません（既存の約 900 件を一括投稿しないため）
+- 取得件数が異常（100 件未満、または前回の 80% 未満）のときは、状態を更新せずワークフローを失敗させます
+- 状態は Slack 投稿が成功した後にだけ更新します。投稿に失敗した場合は、翌日に同じ差分が再度通知されます
+- 要約対象は 1 回あたり最大 60 件です。超えた分は件数のみ表示し、ページ URL で確認してもらいます
+
+### 起動方法（cron-job.org）
+
+GitHub の `schedule` は数時間の遅延・欠落が確認されたため使いません。ITNews と同じく、cron-job.org から `workflow_dispatch` を呼びます。
+
+| 項目 | 設定値 |
+|---|---|
+| URL | `https://api.github.com/repos/Ryuya3214/SlackBot/actions/workflows/release-notes-daily.yml/dispatches` |
+| Method | `POST` |
+| Body | `{"ref":"main"}` |
+| Headers | `Authorization: Bearer <PAT>` / `Accept: application/vnd.github+json` / `Content-Type: application/json` |
+| Schedule | 月〜金、希望の時刻（`Asia/Tokyo`） |
+
+PAT は Fine-grained token で、対象リポジトリを `Ryuya3214/SlackBot` にし、Actions を Read and write にします。
 
 ### メジャーバージョンアップ時の URL 変更（年 3 回: Spring / Summer / Winter）
 
@@ -82,7 +106,8 @@ GitHub Actions (Cron: */15 * * * *)
 
 1. 新しい変更ログページを英語版で開き、URL をコピーする（末尾に `&language=en_US` を付ける）
 2. リポジトリ → Settings → Secrets and variables → Actions → **Variables** → `RELEASE_NOTES_URL` を新規作成（または更新）
-保存済みの URL と現在の URL が異なる場合は、その回を**ベースライン保存のみ**（通知なし）として扱うため、新しいページの項目が一括通知されることはありません。Cache の削除も不要です。
+
+保存済みの URL と現在の URL が異なる場合は、その回を**ベースライン保存のみ**（投稿なし）として扱うため、新しいページの項目が一括投稿されることはありません。Cache の削除も不要です。
 
 URL を設定しない場合は `release_notes.py` の既定値（`release=264`）を使います。
 
@@ -94,10 +119,13 @@ URL を設定しない場合は `release_notes.py` の既定値（`release=264`�
 SlackBot/
 ├── .github/
 │   └── workflows/
-│       └── salesforce-status.yml   # Cron 定義（15分ごと）
-├── check_status.py                  # メインスクリプト
-├── release_notes.py                 # リリースノート変更ログの取得・差分・整形
-├── requirements.txt                 # 依存ライブラリ（requests / playwright）
+│       ├── salesforce-status.yml    # 障害監視（15分ごと）
+│       └── release-notes-daily.yml  # リリースノート日次サマリ（workflow_dispatch）
+├── check_status.py                  # 障害監視スクリプト
+├── release_notes.py                 # 変更ログの取得・差分
+├── release_notes_daily.py           # 日次サマリ（Gemini 要約・Slack 投稿）
+├── requirements.txt                 # 障害監視の依存（requests のみ）
+├── requirements-release-notes.txt   # 日次サマリの依存（requests / playwright / google-genai）
 └── README.md
 ```
 
@@ -107,7 +135,16 @@ SlackBot/
 
 ```bash
 pip install -r requirements.txt
-playwright install chromium
 export SLACK_WEBHOOK_URL="https://hooks.slack.com/triggers/..."
 python check_status.py
+```
+
+日次サマリ:
+
+```bash
+pip install -r requirements-release-notes.txt
+playwright install chromium
+export SLACK_WEBHOOK_URL="https://hooks.slack.com/triggers/..."
+export GEMINI_API_KEY="..."
+python release_notes_daily.py
 ```

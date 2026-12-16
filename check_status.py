@@ -15,8 +15,6 @@ from pathlib import Path
 
 import requests
 
-import release_notes
-
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL", "")
 STATE_FILE = Path("state.json")
 
@@ -272,64 +270,16 @@ def main() -> None:
     prev_state = load_previous_state()
     changes = build_changes(prev_state, curr_state)
 
-    # リリースノート変更ログの監視（失敗しても障害監視は継続する）
-    rn_new_items = check_release_notes(prev_state, curr_state)
-
     save_current_state(curr_state)
 
-    if changes:
-        print(f"{len(changes)} 件の変化を検知しました。Slack に通知します。")
-        post_to_slack(format_message(changes))
-        print("Slack への投稿が完了しました。")
-    else:
-        print("ステータス変化なし。")
+    if not changes:
+        print("変化なし。Slack への通知はスキップします。")
+        return
 
-    if rn_new_items:
-        print(f"リリースノート変更ログに {len(rn_new_items)} 件の新規・更新を検知しました。Slack に通知します。")
-        post_to_slack(release_notes.format_release_notes_message(rn_new_items))
-        print("Slack への投稿が完了しました。")
-    else:
-        print("リリースノート変更なし。")
-
-
-def check_release_notes(prev_state: dict, curr_state: dict) -> list[dict]:
-    """
-    リリースノート変更ログを取得し、curr_state["release_notes"] に保存する項目を設定する。
-    戻り値は通知対象（前回に無かった項目）。
-      - 初回（前回状態なし）: ベースライン保存のみで通知しない
-      - 取得失敗・件数異常: 前回状態を維持し通知しない
-    """
-    prev_items = prev_state.get("release_notes")
-    prev_url = prev_state.get("release_notes_url")
-
-    def keep_previous() -> None:
-        if prev_items is not None:
-            curr_state["release_notes"] = prev_items
-            curr_state["release_notes_url"] = prev_url
-
-    try:
-        items = release_notes.fetch_release_note_items()
-    except Exception as e:  # noqa: BLE001 - 障害監視を止めないため広く捕捉
-        print(f"WARNING: リリースノートの取得に失敗しました: {e}", file=sys.stderr)
-        keep_previous()
-        return []
-
-    # URL が変わった（メジャーバージョンアップ）場合は前回項目と比較せずベースラインを取り直す
-    url_changed = prev_items is not None and prev_url != release_notes.RELEASE_NOTES_URL
-    compare_base = {} if url_changed else (prev_items or {})
-    if not release_notes.is_plausible(items, compare_base):
-        print(f"WARNING: リリースノートの取得件数が異常です（{len(items)} 件）。前回状態を維持します。", file=sys.stderr)
-        keep_previous()
-        return []
-
-    curr_state["release_notes"] = items
-    curr_state["release_notes_url"] = release_notes.RELEASE_NOTES_URL
-    print(f"  リリースノート変更ログ: {len(items)} 件")
-
-    if prev_items is None or url_changed:
-        print("  リリースノートの初回取得または URL 変更のため、ベースライン保存のみ行います。")
-        return []
-    return release_notes.diff_items(prev_items, items)
+    print(f"{len(changes)} 件の変化を検知しました。Slack に通知します。")
+    message = format_message(changes)
+    post_to_slack(message)
+    print("Slack への投稿が完了しました。")
 
 
 if __name__ == "__main__":

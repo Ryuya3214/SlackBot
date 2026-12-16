@@ -1,0 +1,48 @@
+name: Salesforce Release Notes Daily Summary
+
+# 平日朝に cron-job.org から workflow_dispatch API で起動する想定。
+# （GitHub の schedule は数時間の遅延・欠落が確認されたため使用しない）
+on:
+  workflow_dispatch:
+
+# 状態キャッシュの競合を避けるため同時実行しない
+concurrency:
+  group: release-notes-daily
+  cancel-in-progress: false
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore cached state
+        uses: actions/cache@v4
+        with:
+          path: release_notes_state.json
+          key: release-notes-state-${{ github.run_id }}
+          restore-keys: |
+            release-notes-state-
+
+      - name: Install dependencies
+        run: pip install -r requirements-release-notes.txt
+
+      - name: Install Chromium for Playwright
+        run: playwright install --with-deps chromium
+
+      - name: Summarize release notes changes
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # メジャーバージョンアップ時はリポジトリ変数 RELEASE_NOTES_URL を更新する
+          RELEASE_NOTES_URL: ${{ vars.RELEASE_NOTES_URL }}
+        run: python release_notes_daily.py
