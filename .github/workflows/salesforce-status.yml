@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      test_release_notes_count:
+        description: "テスト用: 最新N件のリリースノート項目を新規扱いで通知する（0=無効）。状態は保存しない"
+        required: false
+        default: "0"
 
 jobs:
   check:
@@ -40,4 +45,5 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           # メジャーバージョンアップ時はリポジトリ変数 RELEASE_NOTES_URL を更新する
           RELEASE_NOTES_URL: ${{ vars.RELEASE_NOTES_URL }}
+          TEST_RELEASE_NOTES_COUNT: ${{ github.event.inputs.test_release_notes_count || '0' }}
         run: python check_status.py
