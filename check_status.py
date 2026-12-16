@@ -275,13 +275,6 @@ def main() -> None:
     # リリースノート変更ログの監視（失敗しても障害監視は継続する）
     rn_new_items = check_release_notes(prev_state, curr_state)
 
-    # 手動実行テスト用: 最新 N 件を新規扱いで通知する（保存する状態には影響しない）
-    test_count = int(os.environ.get("TEST_RELEASE_NOTES_COUNT") or "0")
-    if test_count > 0:
-        sample = list(curr_state.get("release_notes", {}).values())[:test_count]
-        print(f"[TEST] リリースノート {len(sample)} 件を新規扱いで通知します。")
-        rn_new_items = sample
-
     save_current_state(curr_state)
 
     if changes:
