@@ -11,9 +11,12 @@ Salesforce Services ステータス監視 → Slack ワークフロー Webhook �
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
+
+JST = timezone(timedelta(hours=9))
 
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL", "")
 STATE_FILE = Path("state.json")
@@ -67,6 +70,40 @@ INCIDENT_TYPE_LABEL = {
     "Informational": "情報",
 }
 
+# 影響の種類（IncidentImpacts[].type）→ 日本語ラベル
+IMPACT_TYPE_LABEL = {
+    "performanceDegradation": "性能低下（遅延・処理の滞り）",
+    "featureServiceDisruption": "機能・サービスの停止",
+    "serviceDisruption": "サービス停止",
+    "availability": "利用不可",
+}
+
+# 影響の重大度（IncidentImpacts[].severity）→ 日本語ラベル
+SEVERITY_LABEL = {
+    "minor": "軽微",
+    "major": "重大",
+    "critical": "致命的",
+}
+
+LATEST_UPDATE_MAX_CHARS = 280  # 最新の経過として載せる原文の最大文字数
+
+
+def to_jst_text(iso: str | None) -> str:
+    """ISO 8601（UTC）を「12/17 18:10（JST）」形式に変換する。変換できなければ空文字。"""
+    if not iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(JST)
+    except ValueError:
+        return ""
+    return dt.strftime("%m/%d %H:%M") + "（JST）"
+
+
+def trim_text(text: str, limit: int = LATEST_UPDATE_MAX_CHARS) -> str:
+    """改行を詰めて、長すぎる原文を切り詰める。"""
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
 
 def fetch_instance_status(instance_key: str) -> dict:
     url = f"https://api.status.salesforce.com/v1/instances/{instance_key}/status"
@@ -75,18 +112,40 @@ def fetch_instance_status(instance_key: str) -> dict:
     return resp.json()
 
 
+def summarize_incident(inc: dict) -> dict:
+    """インシデント 1 件から、通知に使う情報を取り出す（保存される状態にも使う）。"""
+    impacts = inc.get("IncidentImpacts") or []
+    events = sorted(inc.get("IncidentEvents") or [], key=lambda e: e.get("createdAt") or "")
+    latest = events[-1] if events else {}
+    return {
+        "status": inc.get("status", ""),
+        "type": inc.get("type", ""),
+        "service_keys": inc.get("serviceKeys", []),
+        "is_core": inc.get("isCore", False),
+        "started_at": (impacts[0].get("startTime") if impacts else None) or inc.get("createdAt"),
+        "impact_types": sorted({i.get("type", "") for i in impacts if i.get("type")}),
+        "severities": sorted({i.get("severity", "") for i in impacts if i.get("severity")}),
+        "latest_update": latest.get("message", "") or "",
+        "latest_update_at": latest.get("createdAt"),
+    }
+
+
 def extract_active_incidents(data: dict) -> dict[int, dict]:
     """アクティブ（未解決）なインシデントを id をキーとして返す。"""
-    result = {}
-    for inc in data.get("Incidents", []):
-        if inc.get("status") != "Resolved":
-            result[inc["id"]] = {
-                "status": inc.get("status", ""),
-                "type": inc.get("type", ""),
-                "service_keys": inc.get("serviceKeys", []),
-                "is_core": inc.get("isCore", False),
-            }
-    return result
+    return {
+        inc["id"]: summarize_incident(inc)
+        for inc in data.get("Incidents", [])
+        if inc.get("status") != "Resolved"
+    }
+
+
+def extract_resolved_incidents(data: dict) -> dict[int, dict]:
+    """解決済みインシデントを id をキーとして返す（復旧通知で最終の経過を載せるため）。"""
+    return {
+        inc["id"]: summarize_incident(inc)
+        for inc in data.get("Incidents", [])
+        if inc.get("status") == "Resolved"
+    }
 
 
 def extract_active_general_messages(data: dict) -> dict[int, dict]:
@@ -94,9 +153,16 @@ def extract_active_general_messages(data: dict) -> dict[int, dict]:
     result = {}
     for msg in data.get("GeneralMessages", []):
         if msg.get("status") != "Resolved" and msg.get("isVisible", True):
+            updates = sorted(
+                msg.get("InformationalMessageUpdates") or [],
+                key=lambda u: u.get("createdAt") or "",
+            )
             result[msg["id"]] = {
                 "subject": msg.get("subject", ""),
                 "status": msg.get("status", ""),
+                "body": msg.get("body", "") or "",
+                "started_at": msg.get("startDate") or msg.get("createdAt"),
+                "latest_update": (updates[-1].get("message", "") if updates else "") or "",
             }
     return result
 
@@ -114,7 +180,7 @@ def save_current_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def build_changes(prev_state: dict, curr_state: dict) -> list[dict]:
+def build_changes(prev_state: dict, curr_state: dict, resolved: dict | None = None) -> list[dict]:
     """
     curr_state / prev_state の構造:
       {
@@ -122,7 +188,11 @@ def build_changes(prev_state: dict, curr_state: dict) -> list[dict]:
         "JPN6S": {...},
         "general_messages": { msg_id(int): {...}, ... }
       }
+    resolved: {instance_key: {incident_id(int): {...}}}  復旧通知に最終の経過を載せるための情報。
+    各 change は、状態の項目（info）をそのまま "info" として持つ。
+    旧形式の状態（started_at などが無いもの）でも動くよう、整形側で欠けた項目を許容する。
     """
+    resolved = resolved or {}
     changes = []
 
     # インシデント差分
@@ -137,23 +207,19 @@ def build_changes(prev_state: dict, curr_state: dict) -> list[dict]:
                     "kind": "incident",
                     "instance_key": instance_key,
                     "env_label": env_label,
-                    "incident_status": inc_info["status"],
-                    "incident_type": inc_info["type"],
-                    "service_keys": inc_info["service_keys"],
-                    "is_core": inc_info["is_core"],
+                    "info": inc_info,
                 })
 
         for inc_id, inc_info in prev_incidents.items():
             if inc_id not in curr_incidents:
+                # 復旧時は、解決済みの最新情報（最終の経過）があればそれを使う
+                final_info = resolved.get(instance_key, {}).get(inc_id, inc_info)
                 changes.append({
                     "change_type": "resolved",
                     "kind": "incident",
                     "instance_key": instance_key,
                     "env_label": env_label,
-                    "incident_status": "Resolved",
-                    "incident_type": inc_info["type"],
-                    "service_keys": inc_info["service_keys"],
-                    "is_core": inc_info["is_core"],
+                    "info": final_info,
                 })
 
     # GeneralMessages 差分
@@ -165,9 +231,8 @@ def build_changes(prev_state: dict, curr_state: dict) -> list[dict]:
             changes.append({
                 "change_type": "new",
                 "kind": "general_message",
-                "subject": msg_info["subject"],
-                "msg_status": msg_info["status"],
                 "msg_id": msg_id,
+                "info": msg_info,
             })
 
     for msg_id, msg_info in prev_gm.items():
@@ -175,9 +240,8 @@ def build_changes(prev_state: dict, curr_state: dict) -> list[dict]:
             changes.append({
                 "change_type": "resolved",
                 "kind": "general_message",
-                "subject": msg_info["subject"],
-                "msg_status": "Resolved",
                 "msg_id": msg_id,
+                "info": msg_info,
             })
 
     return changes
@@ -188,51 +252,84 @@ def format_service_names(service_keys: list[str]) -> str:
     return "、".join(labels) if labels else "不明"
 
 
-def format_message(changes: list[dict]) -> str:
-    lines = ["*Salesforce ステータス変化通知*"]
+def format_incident(ch: dict) -> str:
+    info = ch["info"]
+    is_new = ch["change_type"] == "new"
+    inc_type = INCIDENT_TYPE_LABEL.get(info.get("type", ""), info.get("type", "") or "障害")
+    core_mark = "（コア機能）" if info.get("is_core") else ""
+    url = f"https://status.salesforce.com/instances/{ch['instance_key']}"
 
-    for ch in changes:
-        if ch["kind"] == "incident":
-            env_label = ch["env_label"]
-            instance_key = ch["instance_key"]
-            services = format_service_names(ch["service_keys"])
-            inc_type = INCIDENT_TYPE_LABEL.get(ch["incident_type"], ch["incident_type"])
-            status_label = INCIDENT_STATUS_LABEL.get(ch["incident_status"], ch["incident_status"])
-            core_mark = "【コア】" if ch["is_core"] else ""
-            url = f"https://status.salesforce.com/instances/{instance_key}"
+    title = (
+        f"🔴 【{ch['env_label']}】{inc_type}が発生しました"
+        if is_new
+        else f"✅ 【{ch['env_label']}】{inc_type}が復旧しました"
+    )
+    lines = [title + core_mark]
+    lines.append(f"　対象: {format_service_names(info.get('service_keys', []))}")
 
-            if ch["change_type"] == "new":
-                lines.append(
-                    f"{status_label} [{env_label}] {core_mark}{inc_type}発生\n"
-                    f"  対象サービス: {services}\n"
-                    f"  詳細: {url}"
-                )
-            elif ch["change_type"] == "resolved":
-                lines.append(
-                    f"{status_label} [{env_label}] {core_mark}{inc_type}復旧\n"
-                    f"  対象サービス: {services}\n"
-                    f"  詳細: {url}"
-                )
+    impacts = [IMPACT_TYPE_LABEL.get(t, t) for t in info.get("impact_types", [])]
+    severities = [SEVERITY_LABEL.get(s, s) for s in info.get("severities", [])]
+    if impacts or severities:
+        parts = [p for p in ("、".join(impacts), f"重大度: {'、'.join(severities)}" if severities else "") if p]
+        lines.append(f"　影響: {' / '.join(parts)}")
 
-        elif ch["kind"] == "general_message":
-            subject = ch["subject"]
-            msg_id = ch["msg_id"]
-            url = f"https://status.salesforce.com/generalmessages/{msg_id}"
+    started = to_jst_text(info.get("started_at"))
+    if started:
+        lines.append(f"　発生: {started}")
+    if not is_new:
+        ended = to_jst_text(info.get("latest_update_at"))
+        if ended:
+            lines.append(f"　最終更新: {ended}")
 
-            if ch["change_type"] == "new":
-                lines.append(
-                    f"ℹ️ *一般通知（新規）*\n"
-                    f"  {subject}\n"
-                    f"  詳細: {url}"
-                )
-            elif ch["change_type"] == "resolved":
-                lines.append(
-                    f"✅ *一般通知（クローズ）*\n"
-                    f"  {subject}\n"
-                    f"  詳細: {url}"
-                )
+    latest = trim_text(info.get("latest_update", ""))
+    if latest:
+        label = "最新の経過（原文）" if is_new else "最終の経過（原文）"
+        lines.append(f"　{label}: {latest}")
 
+    lines.append(f"　詳細: {url}")
     return "\n".join(lines)
+
+
+def format_general_message(ch: dict) -> str:
+    info = ch["info"]
+    is_new = ch["change_type"] == "new"
+    subject = info.get("subject", "")
+    url = f"https://status.salesforce.com/generalmessages/{ch['msg_id']}"
+
+    is_security = subject.lower().startswith("security advisory")
+    if is_new:
+        title = "🔒 【セキュリティ通知】" if is_security else "ℹ️ 【お知らせ】"
+        title += "新しい通知が公開されました"
+    else:
+        title = "✅ 【セキュリティ通知】" if is_security else "✅ 【お知らせ】"
+        title += "通知がクローズされました"
+
+    lines = [title, f"　件名: {subject}"]
+    started = to_jst_text(info.get("started_at"))
+    if started:
+        lines.append(f"　公開: {started}")
+    if is_new:
+        body = trim_text(info.get("body", ""))
+        if body:
+            lines.append(f"　内容（原文）: {body}")
+    latest = trim_text(info.get("latest_update", ""))
+    if latest and not is_new:
+        lines.append(f"　最終の経過（原文）: {latest}")
+    lines.append(f"　詳細: {url}")
+    return "\n".join(lines)
+
+
+def format_message(changes: list[dict]) -> str:
+    """Slack ワークフローは太字記法（*…*）を解釈しないため、記号による装飾は使わない。"""
+    n_new = sum(1 for c in changes if c["change_type"] == "new")
+    n_resolved = len(changes) - n_new
+    counts = "、".join(
+        p for p in (f"発生・新規 {n_new} 件" if n_new else "", f"復旧・クローズ {n_resolved} 件" if n_resolved else "") if p
+    )
+    blocks = [f"【Salesforce ステータス変化】{counts}"]
+    for ch in changes:
+        blocks.append(format_incident(ch) if ch["kind"] == "incident" else format_general_message(ch))
+    return "\n\n".join(blocks)
 
 
 def post_to_slack(message: str) -> None:
@@ -253,11 +350,13 @@ def main() -> None:
     print("Salesforce インスタンスステータスを取得中…")
 
     curr_state = {}
+    resolved = {}
     first_data = None
     for instance_key, env_label in TARGET_INSTANCES.items():
         data = fetch_instance_status(instance_key)
         active = extract_active_incidents(data)
         curr_state[instance_key] = active
+        resolved[instance_key] = extract_resolved_incidents(data)
         print(f"  {instance_key} ({env_label}): アクティブインシデント {len(active)} 件")
         if first_data is None:
             first_data = data
@@ -268,7 +367,7 @@ def main() -> None:
     print(f"  一般通知（GeneralMessages）: アクティブ {len(active_gm)} 件")
 
     prev_state = load_previous_state()
-    changes = build_changes(prev_state, curr_state)
+    changes = build_changes(prev_state, curr_state, resolved)
 
     save_current_state(curr_state)
 
