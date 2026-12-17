@@ -196,12 +196,6 @@ def main() -> None:
         return
 
     new_items = release_notes.diff_items(prev_items, items)
-
-    # 手動実行テスト用: 最新 N 件を新規扱いで投稿する（保存する状態は変更しない）
-    test_count = int(os.environ.get("TEST_RELEASE_NOTES_COUNT") or "0")
-    if test_count > 0:
-        new_items = list(items.values())[:test_count]
-        print(f"[TEST] 最新 {len(new_items)} 件を新規扱いで投稿します（状態は保存しません）。")
     if not new_items:
         print("差分なし。投稿しません。")
         save_state(url, items)
@@ -221,8 +215,6 @@ def main() -> None:
 
     post_to_slack(build_message(new_items, summary, ai_ok, omitted, url))
     print("Slack への投稿が完了しました。")
-    if test_count > 0:
-        return  # テスト投稿では状態を更新しない
     save_state(url, items)  # 投稿成功後にのみ状態を更新する
 
 
