@@ -31,8 +31,9 @@ MAX_MESSAGE_CHARS = 3500
 PROMPT = """あなたは Salesforce 管理者向けに、リリースノートの変更ログを日本語で要約する担当者です。
 読み手は、これを読んで「自分の組織で何か対応が要るか」を数秒で判断したい管理者です。
 
-以下は、前回の確認以降に追加（追加）または更新（更新）された項目です。
-各項目は「機能分野: 件名」の形式で、更新には更新内容が付いています。
+以下は、前回の確認以降に変更ログへ載った項目です。区分は「追加」「更新」「追加後に更新」「削除」「掲載（日付表記なし）」のいずれかです。
+各項目は「機能分野: 件名」の形式で、更新・削除には説明が付いていることがあります。
+「削除」は、いったん公開されたリリースノートが取り下げられたことを表します。
 
 【出力形式】（この形式だけを出力する。前置き・結びは書かない）
 ■ 要注意（確認・対応が必要になり得るもの）
@@ -60,10 +61,11 @@ PROMPT = """あなたは Salesforce 管理者向けに、リリースノート�
 def render_items_for_prompt(items: list[dict]) -> str:
     lines = []
     for it in items:
-        kind = "追加" if it["tag"] == "Added" else "更新"
-        line = f"- ({kind}, {it['week']} の週) {it['title']}"
+        kind = release_notes.TAG_LABEL.get(it["tag"], it["tag"])
+        when = f", {it['week']} の週" if it["week"] else ""
+        line = f"- ({kind}{when}) {it['title']}"
         if it["detail"]:
-            line += f"\n  更新内容(原文): {it['detail']}"
+            line += f"\n  説明(原文): {it['detail']}"
         lines.append(line)
     return "\n".join(lines)
 
@@ -117,8 +119,9 @@ def format_fallback(items: list[dict]) -> str:
     for title, group in grouped.items():
         lines.append(f"・{title}")
         for it in group:
-            label = "追加" if it["tag"] == "Added" else "更新"
-            lines.append(f"　└ {label}（{it['week']} の週）" + (f" {it['detail']}" if it["detail"] else ""))
+            label = release_notes.TAG_LABEL.get(it["tag"], it["tag"])
+            when = f"（{it['week']} の週）" if it["week"] else ""
+            lines.append(f"　└ {label}{when}" + (f" {it['detail']}" if it["detail"] else ""))
     return "\n".join(lines)
 
 
@@ -161,7 +164,11 @@ def load_state() -> dict:
 
 def save_state(url: str, items: dict) -> None:
     STATE_FILE.write_text(
-        json.dumps({"url": url, "items": items}, ensure_ascii=False, indent=2),
+        json.dumps(
+            {"url": url, "parser": release_notes.PARSER_VERSION, "items": items},
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
@@ -176,19 +183,53 @@ def prioritize(items: list[dict]) -> list[dict]:
     return sorted(items, key=score)
 
 
+def resolve_start_url(state: dict) -> str:
+    """監視開始 URL を決める。状態に保存した URL と設定 URL のうち release が新しい方を使う。"""
+    configured = release_notes.RELEASE_NOTES_URL
+    saved = state.get("url")
+    if saved and release_notes.release_number(saved) >= release_notes.release_number(configured):
+        return saved
+    return configured
+
+
 def main() -> None:
-    url = release_notes.RELEASE_NOTES_URL
+    state = load_state()
+    url = resolve_start_url(state)
+
+    switched = False
+    try:
+        new_url = release_notes.detect_new_release_url(url)
+    except Exception as e:  # noqa: BLE001
+        print(f"WARNING: 新リリースの検知に失敗しました（現行 URL で続行）: {e}", file=sys.stderr)
+        new_url = None
+    if new_url:
+        print(f"監視 URL を切り替えます: {url} → {new_url}")
+        url, switched = new_url, True
+
     print(f"リリースノート変更ログを取得中… {url}")
     items = release_notes.fetch_release_note_items(url)
     print(f"  取得: {len(items)} 件")
 
-    state = load_state()
     prev_items = state.get("items")
-    url_changed = prev_items is not None and state.get("url") != url
+    # URL または解析方式が変わると項目キーが一致しないため、通知せずベースラインを作り直す
+    url_changed = prev_items is not None and (
+        state.get("url") != url or state.get("parser") != release_notes.PARSER_VERSION
+    )
 
-    if not release_notes.is_plausible(items, {} if url_changed else (prev_items or {})):
+    # 新リリース直後は項目が少ない（0 件のこともある）ため件数検査を緩める
+    allow_small = switched or prev_items == {}
+    if not release_notes.is_plausible(items, {} if url_changed else (prev_items or {}), allow_small):
         print(f"ERROR: 取得件数が異常です（{len(items)} 件）。状態を更新せず終了します。", file=sys.stderr)
         sys.exit(1)
+
+    if switched:
+        post_to_slack(
+            "【Salesforce リリースノート】新しいリリースのページを検知しました。"
+            f"今後の変更ログはこちらから取得します。\n\n{url}"
+        )
+        print("新リリース検知を Slack に通知しました。ベースラインを保存します。")
+        save_state(url, items)
+        return
 
     if prev_items is None or url_changed:
         print("初回取得または URL 変更のため、ベースライン保存のみ行います（通知なし）。")
